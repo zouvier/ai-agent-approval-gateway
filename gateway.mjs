@@ -4,15 +4,25 @@ import {randomUUID} from 'node:crypto';
 export class FakeReceiver {
   #receipts = new Map();
   #mode;
-  constructor(mode = 'accept') { this.#mode = mode; }
-  get acceptedCount() { return this.#receipts.size; }
-  async submit(id) {
-    if (this.#mode === 'drop') throw Error('no reply');
-    const receipt = this.#receipts.get(id) ?? randomUUID();
-    this.#receipts.set(id, receipt);
-    if (this.#mode === 'lostAck') throw Error('no reply');
-    return receipt;
+
+  constructor(mode = 'accept') {
+    if (!['accept', 'drop', 'lostAck'].includes(mode)) {
+      throw new RangeError('Unknown fake receiver mode');
+    }
+    this.#mode = mode;
   }
+
+  get acceptedCount() { return this.#receipts.size; }
+
+  async submit(id) {
+    if (this.#mode === 'drop') throw new Error('No reply');
+    if (!this.#receipts.has(id)) {
+      this.#receipts.set(id, Object.freeze({submissionId: id, status: 'accepted'}));
+    }
+    if (this.#mode === 'lostAck') throw new Error('No reply');
+    return this.#receipts.get(id);
+  }
+
   lookup(id) { return this.#receipts.get(id) ?? null; }
 }
 
@@ -21,6 +31,7 @@ export function createGateway(receiver, {clock = () => performance.now()} = {}) 
   let revision = 0;
   let state = 'empty';
   let id = null;
+  let pendingLookup = null;
   const audit = [];
   const log = event => audit.push({at: clock(), event, state, revision});
   const claimed = () => ['in_flight', 'accepted', 'unknown'].includes(state);
@@ -30,6 +41,25 @@ export function createGateway(receiver, {clock = () => performance.now()} = {}) 
     current = Object.freeze({recipient, body, revision: ++revision});
     state = nextState;
     log(event);
+  }
+
+  function confirmsAcceptance(receipt) {
+    return receipt?.submissionId === id && receipt.status === 'accepted';
+  }
+
+  async function lookupReceipt() {
+    try {
+      const receipt = await receiver.lookup(id);
+      if (confirmsAcceptance(receipt)) {
+        state = 'accepted';
+        log('receipt_found');
+      } else {
+        log('receipt_unconfirmed');
+      }
+    } catch {
+      log('receipt_lookup_failed');
+    }
+    return state;
   }
 
   // The host gives each caller its own interface. These are in-process roles.
@@ -82,25 +112,23 @@ export function createGateway(receiver, {clock = () => performance.now()} = {}) 
         log('claimed');
         try {
           const receipt = await receiver.submit(id, exact);
-          state = receipt ? 'accepted' : 'unknown';
+          state = confirmsAcceptance(receipt) ? 'accepted' : 'unknown';
         } catch {
           state = 'unknown';
         }
         log(state);
         return state;
       },
+
       async reconcile() {
         if (state !== 'unknown') return state;
-        // Only positive evidence upgrades unknown; absence does not authorize retry.
-        try {
-          if (await receiver.lookup(id)) {
-            state = 'accepted';
-            log('receipt_found');
-          }
-        } catch {
-          log('receipt_lookup_failed');
+        // Concurrent checks share a lookup. Only a later check may look again.
+        if (!pendingLookup) {
+          pendingLookup = Promise.resolve()
+            .then(lookupReceipt)
+            .finally(() => { pendingLookup = null; });
         }
-        return state;
+        return pendingLookup;
       },
     }),
 

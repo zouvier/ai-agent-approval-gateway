@@ -8,10 +8,17 @@ const body = 'A synthetic message.';
 // Count calls separately from acceptances. The receiver deduplicates by ID.
 class ObservedReceiver extends FakeReceiver {
   submissions = [];
+  lookups = [];
+  report = receipt => receipt;
 
-  submit(id, review) {
+  async submit(id, review) {
     this.submissions.push({id, review});
-    return super.submit(id);
+    return this.report(await super.submit(id));
+  }
+
+  lookup(id) {
+    this.lookups.push(id);
+    return this.report(super.lookup(id));
   }
 }
 
@@ -123,22 +130,98 @@ test('claim precedes the first await and a later stop cannot recall the submissi
   assert.ok(gate.inspect().audit.some(entry => entry.event === 'stop_after_claim'));
 });
 
-test('lost acknowledgment stays unknown until a positive receipt', async () => {
+test('the fake receiver rejects unknown modes and deduplicates by submission ID', async () => {
+  assert.throws(() => new FakeReceiver('unsupported'), RangeError);
+  const receiver = new FakeReceiver();
+  const receipt = await receiver.submit('synthetic-id');
+  assert.deepEqual(receipt, {submissionId: 'synthetic-id', status: 'accepted'});
+  assert.ok(Object.isFrozen(receipt));
+  assert.equal(await receiver.submit('synthetic-id'), receipt);
+  assert.equal(receiver.lookup('synthetic-id'), receipt);
+  assert.equal(receiver.acceptedCount, 1);
+});
+
+test('a matching receipt confirms acceptance without a lookup or resubmission', async () => {
+  const {gate, receiver} = setup();
+  approve(gate);
+  assert.equal(await gate.dispatcher.reconcile(), 'approved');
+  assert.equal(await gate.dispatcher.send(), 'accepted');
+  assert.equal(await gate.dispatcher.reconcile(), 'accepted');
+  assert.deepEqual(receiver.lookups, []);
+  assert.equal(receiver.submissions.length, 1);
+  assert.deepEqual(gate.inspect().audit.map(entry => entry.event), [
+    'drafted', 'approved', 'claimed', 'accepted',
+  ]);
+});
+
+test('a lost acknowledgment shares one lookup across concurrent checks', async () => {
   const {gate, receiver} = setup('lostAck');
   approve(gate);
   assert.equal(await gate.dispatcher.send(), 'unknown');
-  assert.equal(await gate.dispatcher.send(), 'unknown');
   assert.equal(receiver.acceptedCount, 1);
+  assert.equal(await gate.dispatcher.send(), 'unknown');
+  const results = await Promise.all([gate.dispatcher.reconcile(), gate.dispatcher.reconcile()]);
+  assert.deepEqual(results, ['accepted', 'accepted']);
   assert.equal(await gate.dispatcher.reconcile(), 'accepted');
   assert.equal(receiver.submissions.length, 1);
+  assert.deepEqual(receiver.lookups, [receiver.submissions[0].id]);
+  assert.deepEqual(gate.inspect().audit.map(entry => entry.event), [
+    'drafted', 'approved', 'claimed', 'unknown', 'dispatch_denied', 'receipt_found',
+  ]);
 });
 
-test('no receipt leaves the send unknown', async () => {
+test('an absent receipt leaves the outcome unknown and the original claim closed', async () => {
   const {gate, receiver} = setup('drop');
+  const review = approve(gate);
+  assert.equal(await gate.dispatcher.send(), 'unknown');
+  assert.equal(gate.owner.stop(), 'unknown');
+  assert.equal(gate.detector.hold(), false);
+  assert.equal(gate.owner.approve(review), false);
+  assert.equal(gate.agent.draft(recipient, body), false);
+  for (let i = 0; i < 2; i++) {
+    assert.equal(await gate.dispatcher.reconcile(), 'unknown');
+    assert.equal(await gate.dispatcher.send(), 'unknown');
+  }
+  const {id} = receiver.submissions[0];
+  assert.deepEqual(receiver.lookups, [id, id]);
+  assert.equal(receiver.submissions.length, 1);
+  assert.equal(receiver.acceptedCount, 0);
+});
+
+for (const [problem, report] of [
+  ['an empty reply', () => null],
+  ['an unstructured reply', () => true],
+  ['a receipt for another submission', receipt => ({...receipt, submissionId: 'other'})],
+  ['a pending status', receipt => ({...receipt, status: 'pending'})],
+]) {
+  test(`${problem} cannot confirm a submission or a lookup`, async () => {
+    const {gate, receiver} = setup();
+    receiver.report = report;
+    approve(gate);
+    assert.equal(await gate.dispatcher.send(), 'unknown');
+    assert.equal(await gate.dispatcher.reconcile(), 'unknown');
+    assert.equal(gate.inspect().audit.at(-1).event, 'receipt_unconfirmed');
+    assert.equal(await gate.dispatcher.send(), 'unknown');
+    assert.equal(receiver.submissions.length, 1);
+    assert.equal(receiver.acceptedCount, 1);
+  });
+}
+
+test('a failed lookup stays unknown and a later receipt can resolve it without a retry', async () => {
+  const {gate, receiver} = setup('lostAck');
   approve(gate);
   assert.equal(await gate.dispatcher.send(), 'unknown');
+  receiver.report = () => { throw new Error(`${recipient} ${body}`); };
   assert.equal(await gate.dispatcher.reconcile(), 'unknown');
+  assert.equal(gate.inspect().audit.at(-1).event, 'receipt_lookup_failed');
+
+  receiver.report = receipt => receipt;
+  assert.equal(await gate.dispatcher.reconcile(), 'accepted');
   assert.equal(receiver.submissions.length, 1);
+  const {id} = receiver.submissions[0];
+  assert.deepEqual(receiver.lookups, [id, id]);
+  const audit = JSON.stringify(gate.inspect());
+  for (const excluded of [recipient, body, id]) assert.ok(!audit.includes(excluded));
 });
 
 test('inspection returns a detached audit with only decision metadata', async () => {

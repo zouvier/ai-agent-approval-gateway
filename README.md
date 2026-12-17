@@ -46,10 +46,25 @@ Each [gateway](gateway.mjs) handles one action. The host gives the agent the dra
 
 **After claim**, the gateway has already committed to one submission. It enters `in_flight` before awaiting the receiver. A later stop records `stop_after_claim` and cannot recall the submission. Edits, holds, and approvals can no longer change it.
 
-A missing acknowledgment leaves the outcome `unknown`. The gateway checks for a positive receipt without repeating the action. [The tests](gateway.test.mjs) count submissions separately from accepted messages, so receiver deduplication cannot hide a second call.
+## What if the reply is lost?
+
+A failed call can look the same whether the receiver recorded the message or never saw it. The gateway records `unknown` if submission throws or returns no matching acceptance receipt. Calling `send()` again never resubmits that action.
+
+| Fake receiver mode | What the receiver records | `send()` | `dispatcher.reconcile()` |
+| --- | --- | --- | --- |
+| `accept` (default) | One message, acknowledgment returned | `accepted` | `accepted` without a lookup |
+| `lostAck` | One message, acknowledgment lost | `unknown` | `accepted` after finding the receipt |
+| `drop` | Nothing, no acknowledgment | `unknown` | `unknown` because no receipt exists |
+
+`reconcile()` only looks up the original submission ID. Concurrent checks share one lookup. The gateway accepts a receipt from either step only if its `submissionId` matches and its `status` is `accepted`. A missing or mismatched receipt, a pending status, or a lookup error leaves the outcome `unknown`. A later check can still resolve it.
+
+[The tests](gateway.test.mjs) count calls separately from accepted messages so receiver deduplication cannot hide a second submission.
 
 ## Scope and limits
 
-`inspect()` returns the state and a copy of the audit trail. Each entry contains only time, event, state, and revision. The live review still contains the recipient and body in memory.
+- One gateway handles one action in one Node.js process. A restart loses its state, receipts, and audit trail. Separate instances do not coordinate.
+- The host and fake receiver are trusted. The role interfaces provide no authentication or process isolation. Receipt checks match fields within this simulation. They do not prove delivery to a person.
+- The fake receiver simulates missing replies by throwing. There is no timeout scheduler. A submission promise that never settles stays `in_flight`.
+- `inspect()` returns the state and a copy of the audit trail. Each entry contains only time, event, state, and revision. The live review still holds the recipient and body in memory.
 
-This is a single-process, in-memory prototype with a fake receiver. Its interfaces provide no authentication or process isolation. A restart loses the review, claim, receipts, and audit trail. It does not send real email or connect to a live agent.
+This is a defensive demonstration with synthetic data. It sends no real email and connects to no live agent.
