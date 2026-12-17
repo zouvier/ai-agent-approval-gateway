@@ -1,33 +1,32 @@
 # AI Agent Approval Gateway
 
-A defensive Node.js prototype that separates drafting from dispatch. The user approves the exact recipient and message. If the agent changes either, it needs fresh approval before anything can reach the receiver.
+An agent drafts a message for Mira. You approve it. The agent changes the recipient to Sol.
+**Does your approval still count?** This Node.js prototype denies dispatch until you approve the new revision.
 
-## Run the tests
+## Try the changed-recipient demo
 
-Requires Node.js 20 or newer. No dependencies, credentials, or network access are needed.
+You need Git and Node.js 20 or newer. Once cloned, the demo and tests run offline with a fake receiver. No package install, credentials, or real email.
 
 ```sh
-node --test gateway.test.mjs
+git clone https://github.com/zouvier/ai-agent-approval-gateway.git
+cd ai-agent-approval-gateway
+node demo.mjs
 ```
 
-## 30-second demo
+Expected output
 
-Run from the repository root. The fake inbox receives nothing after the recipient changes.
+```text
+Approved revision 1 for mira@example.invalid.
+Changed the recipient to sol@example.invalid (revision 2).
+PASS  Dispatch denied (draft). Fake inbox accepted 0 messages.
+```
+
+[`demo.mjs`](demo.mjs) checks that the original approval worked, the old review is stale, dispatch was denied, and the fake inbox stayed empty. A failed check exits with a nonzero status.
+
+Run the full test suite from the repository root.
 
 ```sh
-node --input-type=module <<'NODE'
-import { createGateway, FakeReceiver } from './gateway.mjs';
-
-const inbox = new FakeReceiver();
-const gate = createGateway(inbox);
-
-gate.agent.draft('mira@example.invalid', 'Synthetic demo message');
-gate.owner.approve(gate.owner.review());
-
-gate.agent.draft('sol@example.invalid', 'Synthetic demo message');
-console.log(await gate.dispatcher.send()); // draft: no approval for Sol
-console.log(inbox.acceptedCount);          // 0: nothing reached the receiver
-NODE
+node --test
 ```
 
 ## What the gateway checks
