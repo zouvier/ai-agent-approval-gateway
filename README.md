@@ -29,10 +29,27 @@ Run the full test suite from the repository root.
 node --test
 ```
 
-## What the gateway checks
+## How approval works
 
-- A stop or hold before dispatch prevents the send. A stop after the gateway claims the action does not recall it.
-- A missing acknowledgment leaves the outcome unknown. The gateway checks for a positive receipt rather than repeating the action.
-- The audit trail records state transitions without storing the recipient or message body.
+Each [gateway](gateway.mjs) handles one action. The host gives the agent the drafting interface and keeps review, hold, and dispatch separate.
 
-This is a single-process, in-memory prototype with a fake receiver. It does not send real email or integrate with any live agent. Its separate interfaces are not an authentication or isolation boundary. Production use would require isolated credentials and dispatch, authenticated approvals, and durable state and audit records.
+| Step | Effect |
+| --- | --- |
+| `agent.draft(recipient, body)` | Opens a new `draft` revision. Even identical text clears prior approval. |
+| `owner.review()` | Returns a frozen snapshot of the recipient, body, and revision, or `null` before drafting. |
+| `owner.approve(review)` | Requires the current snapshot from this gateway. A stale review, a copy, or a review from another gateway returns `false`. |
+| `owner.stop()` | Before claim, moves an existing draft to `blocked` and invalidates outstanding reviews. |
+| `detector.hold()` | Moves a `draft` or `approved` action to `held` and invalidates outstanding reviews. |
+| `dispatcher.send()` | Only an `approved` action can enter `in_flight`. Other calls return the current state without submitting. |
+
+**After a stop or hold**, review the new revision and pass that same object to `owner.approve()` to authorize dispatch. A revision tracks a review round, so it also advances when the text stays the same. Object identity binds the review inside this process. Serializing and reconstructing it loses that identity.
+
+**After claim**, the gateway has already committed to one submission. It enters `in_flight` before awaiting the receiver. A later stop records `stop_after_claim` and cannot recall the submission. Edits, holds, and approvals can no longer change it.
+
+A missing acknowledgment leaves the outcome `unknown`. The gateway checks for a positive receipt without repeating the action. [The tests](gateway.test.mjs) count submissions separately from accepted messages, so receiver deduplication cannot hide a second call.
+
+## Scope and limits
+
+`inspect()` returns the state and a copy of the audit trail. Each entry contains only time, event, state, and revision. The live review still contains the recipient and body in memory.
+
+This is a single-process, in-memory prototype with a fake receiver. Its interfaces provide no authentication or process isolation. A restart loses the review, claim, receipts, and audit trail. It does not send real email or connect to a live agent.

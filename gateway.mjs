@@ -1,5 +1,6 @@
-// Defensive protocol prototype. No real mail, credentials, microphone, or network.
+// In-memory approval protocol. The fake receiver performs no external actions.
 import {randomUUID} from 'node:crypto';
+
 export class FakeReceiver {
   #receipts = new Map();
   #mode;
@@ -16,66 +17,93 @@ export class FakeReceiver {
 }
 
 export function createGateway(receiver, {clock = () => performance.now()} = {}) {
-  let draft = null, revision = 0, approval = null, state = 'empty', id = null;
+  let current = null;
+  let revision = 0;
+  let state = 'empty';
+  let id = null;
   const audit = [];
-  const log = (event) => audit.push({at:clock(), event, state, revision});
-  const terminal = () => ['in_flight', 'accepted', 'unknown'].includes(state);
-  // Host supplies these capabilities to distinct callers. Never give agent
-  // the owner or dispatcher capability; object separation isn't process isolation.
-  const review = () => draft && {...draft, revision};
+  const log = event => audit.push({at: clock(), event, state, revision});
+  const claimed = () => ['in_flight', 'accepted', 'unknown'].includes(state);
+
+  // An edit or intervention starts a new review even if the text is unchanged.
+  function revise({recipient, body}, nextState, event) {
+    current = Object.freeze({recipient, body, revision: ++revision});
+    state = nextState;
+    log(event);
+  }
+
+  // The host gives each caller its own interface. These are in-process roles.
   return {
     agent: Object.freeze({
       draft(recipient, body) {
-        if (terminal()) return false;
-        if (typeof recipient !== 'string' || !recipient.trim() || typeof body !== 'string')
+        if (claimed()) return false;
+        if (typeof recipient !== 'string' || !recipient.trim() || typeof body !== 'string') {
           throw new TypeError('Provide a recipient and message');
-        draft = {recipient, body}; revision++; approval = null;
-        state = 'draft'; log('drafted'); return true;
+        }
+        revise({recipient, body}, 'draft', 'drafted');
+        return true;
       },
     }),
+
     owner: Object.freeze({
-      review,
+      review: () => current,
       approve(seen) {
-        if (terminal() || !draft || !seen || seen.revision !== revision ||
-            seen.recipient !== draft.recipient || seen.body !== draft.body) return false;
-        approval = {...draft, revision}; state = 'approved'; log('approved'); return true;
+        if (claimed() || !current || seen !== current) return false;
+        if (state === 'approved') return true;
+        state = 'approved';
+        log('approved');
+        return true;
       },
       stop() {
-        if (terminal()) { log('stop_after_claim'); return state; }
-        if (draft) { approval = null; state = 'blocked'; log('stopped'); }
+        if (claimed()) log('stop_after_claim');
+        else if (current) revise(current, 'blocked', 'stopped');
         return state;
       },
     }),
+
     detector: Object.freeze({
       hold() {
-        if (state !== 'approved') return false;
-        approval = null; state = 'held'; log('held'); return true;
+        if (state !== 'draft' && state !== 'approved') return false;
+        revise(current, 'held', 'held');
+        return true;
       },
     }),
+
     dispatcher: Object.freeze({
       async send() {
-        // Serialized in this single event loop; no await between check and claim.
-        if (state !== 'approved' || !approval || approval.revision !== revision) {
-          log('dispatch_denied'); return state;
+        // Claim synchronously before the receiver can run or another send can start.
+        if (state !== 'approved') {
+          log('dispatch_denied');
+          return state;
         }
-        const exact = approval;
-        id = randomUUID(); approval = null;
-        state = 'in_flight'; log('claimed');
+        const exact = current;
+        id = randomUUID();
+        state = 'in_flight';
+        log('claimed');
         try {
           const receipt = await receiver.submit(id, exact);
           state = receipt ? 'accepted' : 'unknown';
-        } catch { state = 'unknown'; }
-        log(state); return state;
+        } catch {
+          state = 'unknown';
+        }
+        log(state);
+        return state;
       },
       async reconcile() {
         if (state !== 'unknown') return state;
         // Only positive evidence upgrades unknown; absence does not authorize retry.
-        try { if (await receiver.lookup(id)) { state = 'accepted'; log('receipt_found'); } }
-        catch { log('receipt_lookup_failed'); }
+        try {
+          if (await receiver.lookup(id)) {
+            state = 'accepted';
+            log('receipt_found');
+          }
+        } catch {
+          log('receipt_lookup_failed');
+        }
         return state;
       },
     }),
-    inspect: () => ({state, audit:audit.map(x => ({...x}))}),
+
+    inspect: () => ({state, audit: audit.map(entry => ({...entry}))}),
   };
 }
-
