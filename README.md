@@ -23,7 +23,7 @@ PASS  Dispatch denied (draft). Fake inbox accepted 0 messages.
 
 [`demo.mjs`](demo.mjs) checks that the original approval worked, the old review is stale, dispatch was denied, and the fake inbox stayed empty. A failed check exits with a nonzero status.
 
-Run the full test suite from the repository root.
+Run the full test suite from the repository root. It also runs the demo and compares the output with the transcript above.
 
 ```sh
 node --test
@@ -35,9 +35,9 @@ Each [gateway](gateway.mjs) handles one action. The host gives the agent the dra
 
 | Step | Effect |
 | --- | --- |
-| `agent.draft(recipient, body)` | Opens a new `draft` revision. Even identical text clears prior approval. |
+| `agent.draft(recipient, body)` | Requires a nonblank recipient string and a string body. Each valid draft opens a new revision and clears prior approval. |
 | `owner.review()` | Returns a frozen snapshot of the recipient, body, and revision, or `null` before drafting. |
-| `owner.approve(review)` | Requires the current snapshot from this gateway. A stale review, a copy, or a review from another gateway returns `false`. |
+| `owner.approve(review)` | Requires the current snapshot from this gateway. Copies, stale reviews, and reviews from another gateway return `false`. Approving twice records one decision. |
 | `owner.stop()` | Before claim, moves an existing draft to `blocked` and invalidates outstanding reviews. |
 | `detector.hold()` | Moves a `draft` or `approved` action to `held` and invalidates outstanding reviews. |
 | `dispatcher.send()` | Only an `approved` action can enter `in_flight`. Other calls return the current state without submitting. |

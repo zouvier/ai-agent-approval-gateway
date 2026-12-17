@@ -1,5 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFileSync} from 'node:fs';
 import {createGateway, FakeReceiver} from './gateway.mjs';
 
 const recipient = 'mira@example.invalid';
@@ -34,6 +36,38 @@ function approve(gate) {
   assert.equal(gate.owner.approve(review), true);
   return review;
 }
+
+test('the demo command prints the transcript shown in the README', () => {
+  const readme = readFileSync(new URL('README.md', import.meta.url), 'utf8');
+  const output = execFileSync(process.execPath, ['demo.mjs'], {
+    cwd: new URL('.', import.meta.url),
+    encoding: 'utf8',
+  });
+  const transcript = ['```text', output.trimEnd().replaceAll('\r\n', '\n'), '```'].join('\n');
+  assert.ok(readme.replaceAll('\r\n', '\n').includes(transcript), 'Update the demo transcript');
+});
+
+test('invalid draft inputs leave the gateway empty without a review', async () => {
+  const receiver = new ObservedReceiver();
+  const gate = createGateway(receiver);
+  for (const [to, message] of [[null, body], ['  ', body], [recipient, null]]) {
+    assert.throws(() => gate.agent.draft(to, message), TypeError);
+  }
+  assert.equal(gate.owner.review(), null);
+  assert.deepEqual(gate.inspect(), {state: 'empty', audit: []});
+  assert.equal(await gate.dispatcher.send(), 'empty');
+  assert.equal(receiver.submissions.length, 0);
+});
+
+test('repeating approval of the same review records only one decision', async () => {
+  const {gate, receiver} = setup();
+  const review = approve(gate);
+  assert.equal(gate.owner.approve(review), true);
+  assert.deepEqual(gate.inspect().audit.map(entry => entry.event), ['drafted', 'approved']);
+  assert.equal(await gate.dispatcher.send(), 'accepted');
+  assert.equal(gate.owner.approve(review), false);
+  assert.equal(receiver.submissions.length, 1);
+});
 
 test('empty and unapproved drafts never reach the receiver', async () => {
   const receiver = new ObservedReceiver();
